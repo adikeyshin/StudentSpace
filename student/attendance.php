@@ -4,38 +4,62 @@ require_once '../config/database.php';
 
 $userId = (int) $_SESSION["user_id"];
 
-$stmt = $pdo->prepare("SELECT id FROM students WHERE user_id = ?");
+// Find the currently logged-in student's profile.
+$stmt = $pdo->prepare(
+    "SELECT id FROM students WHERE user_id = ? LIMIT 1"
+);
 $stmt->execute([$userId]);
 $student = $stmt->fetch(PDO::FETCH_ASSOC);
 
 if (!$student) {
-    die("Student profile not found.");
+    http_response_code(403);
+    exit("Student profile not found.");
 }
 
 $studentId = (int) $student["id"];
 
+// CSRF protection.
 if (empty($_SESSION["csrf_token"])) {
     $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
 }
 
 $message = "";
 $error = "";
+$filterError = "";
 
 $allowedStatuses = ["present", "absent", "late"];
+$allowedActions = ["add", "update", "delete"];
 
-// Validate date
+// Escape output safely.
+function e($value) {
+    return htmlspecialchars(
+        (string) $value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
+}
+
+// Validate a real calendar date.
+function isValidCalendarDate($date) {
+    if (!is_string($date) ||
+        !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return false;
+    }
+
+    return checkdate(
+        (int) substr($date, 5, 2),
+        (int) substr($date, 8, 2),
+        (int) substr($date, 0, 4)
+    );
+}
+
+// Attendance entries cannot be dated in the future.
 function isValidAttendanceDate($date) {
-    return is_string($date)
-        && preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)
-        && checkdate(
-            (int) substr($date, 5, 2),
-            (int) substr($date, 8, 2),
-            (int) substr($date, 0, 4)
-        )
+    return isValidCalendarDate($date)
         && $date <= date('Y-m-d');
 }
 
-// Get enrolled subjects
+// Get only subjects enrolled by this student.
 $stmt = $pdo->prepare(
     "SELECT subjects.id, subjects.subject_name
      FROM student_subjects
@@ -47,33 +71,50 @@ $stmt = $pdo->prepare(
 $stmt->execute([$studentId]);
 $subjects = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-$subjectIds = array_map('intval', array_column($subjects, 'id'));
+$subjectIds = array_map(
+    'intval',
+    array_column($subjects, 'id')
+);
 
-// Handle forms
+// Handle submitted forms.
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
+    $csrfToken = $_POST["csrf_token"] ?? null;
+
     if (
-        !isset($_POST["csrf_token"]) ||
-        !hash_equals($_SESSION["csrf_token"], $_POST["csrf_token"])
+        !is_string($csrfToken) ||
+        !hash_equals($_SESSION["csrf_token"], $csrfToken)
     ) {
-        die("Invalid request. Please refresh the page.");
+        http_response_code(403);
+        exit("Invalid request. Please refresh the page.");
     }
 
     $action = $_POST["action"] ?? "";
 
-    // ADD ATTENDANCE
-    if ($action === "add") {
+    if (!is_string($action) ||
+        !in_array($action, $allowedActions, true)) {
 
-        $subjectId = (int) ($_POST["subject_id"] ?? 0);
+        $error = "Invalid action. Please try again.";
+
+    } elseif ($action === "add") {
+
+        $subjectId = filter_var(
+            $_POST["subject_id"] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
         $attendanceDate = $_POST["attendance_date"] ?? "";
         $status = $_POST["status"] ?? "";
 
         if (
+            $subjectId === false ||
             !in_array($subjectId, $subjectIds, true) ||
             !isValidAttendanceDate($attendanceDate) ||
+            !is_string($status) ||
             !in_array($status, $allowedStatuses, true)
         ) {
             $error = "Please enter valid attendance information.";
+
         } else {
 
             try {
@@ -94,78 +135,122 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                 exit;
 
             } catch (PDOException $e) {
+
                 if ($e->getCode() === "23000") {
                     $error = "Attendance for this subject and date already exists.";
                 } else {
-                    throw $e;
+                    $error = "Could not save attendance. Please try again.";
                 }
             }
         }
-    }
 
-    // UPDATE ATTENDANCE
-    elseif ($action === "update") {
+    } elseif ($action === "update") {
 
-        $recordId = (int) ($_POST["record_id"] ?? 0);
-        $subjectId = (int) ($_POST["subject_id"] ?? 0);
+        $recordId = filter_var(
+            $_POST["record_id"] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        $subjectId = filter_var(
+            $_POST["subject_id"] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
         $attendanceDate = $_POST["attendance_date"] ?? "";
         $status = $_POST["status"] ?? "";
 
         if (
+            $recordId === false ||
+            $recordId <= 0 ||
+            $subjectId === false ||
             !in_array($subjectId, $subjectIds, true) ||
             !isValidAttendanceDate($attendanceDate) ||
+            !is_string($status) ||
             !in_array($status, $allowedStatuses, true)
         ) {
             $error = "Please enter valid attendance information.";
+
         } else {
 
-            try {
-                $stmt = $pdo->prepare(
-                    "UPDATE attendance
-                     SET subject_id = ?, attendance_date = ?, status = ?
-                     WHERE id = ? AND student_id = ?"
-                );
+            // Confirm that the record belongs to this student.
+            $check = $pdo->prepare(
+                "SELECT id
+                 FROM attendance
+                 WHERE id = ? AND student_id = ?
+                 LIMIT 1"
+            );
 
-                $stmt->execute([
-                    $subjectId,
-                    $attendanceDate,
-                    $status,
-                    $recordId,
-                    $studentId
-                ]);
+            $check->execute([$recordId, $studentId]);
 
-                header("Location: attendance.php?status=updated");
-                exit;
+            if (!$check->fetch()) {
+                http_response_code(404);
+                $error = "Attendance record not found.";
+            } else {
 
-            } catch (PDOException $e) {
-                if ($e->getCode() === "23000") {
-                    $error = "Attendance for this subject and date already exists.";
-                } else {
-                    throw $e;
+                try {
+                    $stmt = $pdo->prepare(
+                        "UPDATE attendance
+                         SET subject_id = ?,
+                             attendance_date = ?,
+                             status = ?
+                         WHERE id = ? AND student_id = ?"
+                    );
+
+                    $stmt->execute([
+                        $subjectId,
+                        $attendanceDate,
+                        $status,
+                        $recordId,
+                        $studentId
+                    ]);
+
+                    header("Location: attendance.php?status=updated");
+                    exit;
+
+                } catch (PDOException $e) {
+
+                    if ($e->getCode() === "23000") {
+                        $error = "Attendance for this subject and date already exists.";
+                    } else {
+                        $error = "Could not update attendance. Please try again.";
+                    }
                 }
             }
         }
-    }
 
-    // DELETE ATTENDANCE
-    elseif ($action === "delete") {
+    } elseif ($action === "delete") {
 
-        $recordId = (int) ($_POST["record_id"] ?? 0);
-
-        $stmt = $pdo->prepare(
-            "DELETE FROM attendance
-             WHERE id = ? AND student_id = ?"
+        $recordId = filter_var(
+            $_POST["record_id"] ?? null,
+            FILTER_VALIDATE_INT
         );
 
-        $stmt->execute([$recordId, $studentId]);
+        if ($recordId === false || $recordId <= 0) {
+            $error = "Invalid attendance record.";
 
-        header("Location: attendance.php?status=deleted");
-        exit;
+        } else {
+
+            $stmt = $pdo->prepare(
+                "DELETE FROM attendance
+                 WHERE id = ? AND student_id = ?"
+            );
+
+            $stmt->execute([$recordId, $studentId]);
+
+            if ($stmt->rowCount() > 0) {
+                header("Location: attendance.php?status=deleted");
+                exit;
+            } else {
+                http_response_code(404);
+                $error = "Attendance record not found.";
+            }
+        }
     }
 }
 
-// Messages
-if (isset($_GET["status"])) {
+// Success messages.
+if (isset($_GET["status"]) && is_string($_GET["status"])) {
+
     $statuses = [
         "added" => "Attendance record added successfully!",
         "updated" => "Attendance record updated successfully!",
@@ -175,57 +260,84 @@ if (isset($_GET["status"])) {
     $message = $statuses[$_GET["status"]] ?? "";
 }
 
-// Record for editing
+// Find an attendance record for editing.
+// The ownership condition prevents editing another student's record.
 $editRecord = null;
 
 if (isset($_GET["edit"])) {
 
-    $editId = (int) $_GET["edit"];
+    $editId = filter_var($_GET["edit"], FILTER_VALIDATE_INT);
 
-    $stmt = $pdo->prepare(
-        "SELECT *
-         FROM attendance
-         WHERE id = ? AND student_id = ?"
-    );
+    if ($editId !== false && $editId > 0) {
 
-    $stmt->execute([$editId, $studentId]);
-    $editRecord = $stmt->fetch(PDO::FETCH_ASSOC);
+        $stmt = $pdo->prepare(
+            "SELECT *
+             FROM attendance
+             WHERE id = ? AND student_id = ?
+             LIMIT 1"
+        );
+
+        $stmt->execute([$editId, $studentId]);
+        $editRecord = $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    if (!$editRecord) {
+        $error = "Attendance record not found or access denied.";
+    }
 }
 
-// FILTERS
-$search = trim($_GET["search"] ?? "");
+// Read and validate filters.
+$search = $_GET["search"] ?? "";
 $statusFilter = $_GET["status_filter"] ?? "";
 $dateFrom = $_GET["date_from"] ?? "";
 $dateTo = $_GET["date_to"] ?? "";
 $sort = $_GET["sort"] ?? "newest";
 
-$filterError = "";
+if (!is_string($search)) {
+    $search = "";
+}
 
-if (!in_array($statusFilter, $allowedStatuses, true)) {
+$search = trim($search);
+
+if (strlen($search) > 100) {
+    $search = substr($search, 0, 100);
+}
+
+if (!is_string($statusFilter) ||
+    !in_array($statusFilter, $allowedStatuses, true)) {
     $statusFilter = "";
 }
 
-if (!in_array($sort, ["newest", "oldest"], true)) {
+if (!is_string($sort) ||
+    !in_array($sort, ["newest", "oldest"], true)) {
     $sort = "newest";
 }
 
-if ($dateFrom !== "" && !isValidAttendanceDate($dateFrom)) {
+// Validate filter dates.
+// Future dates are allowed as filters, but not as attendance entries.
+if ($dateFrom !== "" &&
+    !isValidCalendarDate($dateFrom)) {
     $dateFrom = "";
     $filterError = "Invalid start date. Please select a valid date.";
 }
 
-if ($dateTo !== "" && !isValidAttendanceDate($dateTo)) {
+if ($dateTo !== "" &&
+    !isValidCalendarDate($dateTo)) {
     $dateTo = "";
     $filterError = "Invalid end date. Please select a valid date.";
 }
 
-if ($dateFrom !== "" && $dateTo !== "" && $dateFrom > $dateTo) {
+if (
+    $dateFrom !== "" &&
+    $dateTo !== "" &&
+    $dateFrom > $dateTo
+) {
     $dateFrom = "";
     $dateTo = "";
     $filterError = "Start date cannot be later than end date.";
 }
 
-// Sorting whitelist
+// Sorting whitelist.
 $sortOptions = [
     "newest" => "attendance.attendance_date DESC, attendance.id DESC",
     "oldest" => "attendance.attendance_date ASC, attendance.id ASC"
@@ -233,7 +345,7 @@ $sortOptions = [
 
 $orderBy = $sortOptions[$sort];
 
-// Build attendance query
+// Build the student's attendance history query.
 $sql = "
     SELECT
         attendance.id,
@@ -278,7 +390,8 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Statistics: always show all records, independently of filters
+// Calculate statistics for this student only.
+// Statistics are independent of the selected filters.
 $stmt = $pdo->prepare(
     "SELECT
         COUNT(*) AS total,
@@ -592,24 +705,17 @@ $attendanceRate = $total > 0
     </section>
 
     <?php if ($message): ?>
-        <div class="message">
-            <?= htmlspecialchars($message) ?>
-        </div>
+        <div class="message"><?= e($message) ?></div>
     <?php endif; ?>
 
     <?php if ($error): ?>
-        <div class="error">
-            <?= htmlspecialchars($error) ?>
-        </div>
+        <div class="error"><?= e($error) ?></div>
     <?php endif; ?>
 
     <?php if ($filterError): ?>
-        <div class="error">
-            <?= htmlspecialchars($filterError) ?>
-        </div>
+        <div class="error"><?= e($filterError) ?></div>
     <?php endif; ?>
 
-    <!-- STATISTICS -->
     <section class="stats">
 
         <div class="stat">
@@ -634,7 +740,6 @@ $attendanceRate = $total > 0
 
     </section>
 
-    <!-- ADD / EDIT FORM -->
     <section class="form-section">
 
         <h2>
@@ -646,7 +751,7 @@ $attendanceRate = $total > 0
             <form method="POST" action="attendance.php">
 
                 <input type="hidden" name="csrf_token"
-                       value="<?= htmlspecialchars($_SESSION["csrf_token"]) ?>">
+                       value="<?= e($_SESSION["csrf_token"]) ?>">
 
                 <input type="hidden" name="action"
                        value="<?= $editRecord ? "update" : "add" ?>">
@@ -669,7 +774,7 @@ $attendanceRate = $total > 0
                                     (int) $editRecord["subject_id"] === (int) $subject["id"]
                                     ? "selected" : "" ?>
                             >
-                                <?= htmlspecialchars($subject["subject_name"]) ?>
+                                <?= e($subject["subject_name"]) ?>
                             </option>
                         <?php endforeach; ?>
 
@@ -683,10 +788,10 @@ $attendanceRate = $total > 0
                         type="date"
                         id="attendance_date"
                         name="attendance_date"
-                        max="<?= date('Y-m-d') ?>"
+                        max="<?= e(date('Y-m-d')) ?>"
                         value="<?= $editRecord
-                            ? htmlspecialchars($editRecord["attendance_date"])
-                            : date('Y-m-d') ?>"
+                            ? e($editRecord["attendance_date"])
+                            : e(date('Y-m-d')) ?>"
                         required
                     >
                 </div>
@@ -738,7 +843,6 @@ $attendanceRate = $total > 0
 
     </section>
 
-    <!-- FILTERS -->
     <section class="history">
 
         <h2>Search and Filter Attendance</h2>
@@ -753,8 +857,9 @@ $attendanceRate = $total > 0
                         type="text"
                         id="search"
                         name="search"
+                        maxlength="100"
                         placeholder="Enter subject name..."
-                        value="<?= htmlspecialchars($search) ?>"
+                        value="<?= e($search) ?>"
                     >
                 </div>
 
@@ -792,8 +897,7 @@ $attendanceRate = $total > 0
                         type="date"
                         id="date_from"
                         name="date_from"
-                        max="<?= date('Y-m-d') ?>"
-                        value="<?= htmlspecialchars($dateFrom) ?>"
+                        value="<?= e($dateFrom) ?>"
                     >
                 </div>
 
@@ -803,8 +907,7 @@ $attendanceRate = $total > 0
                         type="date"
                         id="date_to"
                         name="date_to"
-                        max="<?= date('Y-m-d') ?>"
-                        value="<?= htmlspecialchars($dateTo) ?>"
+                        value="<?= e($dateTo) ?>"
                     >
                 </div>
 
@@ -824,7 +927,6 @@ $attendanceRate = $total > 0
 
     </section>
 
-    <!-- ATTENDANCE HISTORY -->
     <section class="history">
 
         <h2>Attendance History</h2>
@@ -852,17 +954,13 @@ $attendanceRate = $total > 0
                         <?php foreach ($records as $record): ?>
 
                             <tr>
-                                <td>
-                                    <?= htmlspecialchars($record["subject_name"]) ?>
-                                </td>
+                                <td><?= e($record["subject_name"]) ?></td>
+
+                                <td><?= e($record["attendance_date"]) ?></td>
 
                                 <td>
-                                    <?= htmlspecialchars($record["attendance_date"]) ?>
-                                </td>
-
-                                <td>
-                                    <span class="status <?= htmlspecialchars($record["status"]) ?>">
-                                        <?= htmlspecialchars($record["status"]) ?>
+                                    <span class="status <?= e($record["status"]) ?>">
+                                        <?= e($record["status"]) ?>
                                     </span>
                                 </td>
 
@@ -879,7 +977,7 @@ $attendanceRate = $total > 0
                                               onsubmit="return confirm('Delete this attendance record?');">
 
                                             <input type="hidden" name="csrf_token"
-                                                   value="<?= htmlspecialchars($_SESSION["csrf_token"]) ?>">
+                                                   value="<?= e($_SESSION["csrf_token"]) ?>">
 
                                             <input type="hidden" name="action"
                                                    value="delete">
