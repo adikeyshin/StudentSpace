@@ -4,6 +4,22 @@ require_once '../config/database.php';
 
 $userId = (int) $_SESSION["user_id"];
 
+function e($value) {
+    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+}
+
+function validDate($date) {
+    if (!is_string($date) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return false;
+    }
+
+    return checkdate(
+        (int) substr($date, 5, 2),
+        (int) substr($date, 8, 2),
+        (int) substr($date, 0, 4)
+    );
+}
+
 // Find current student
 $stmt = $pdo->prepare(
     "SELECT id FROM students WHERE user_id = ?"
@@ -18,14 +34,17 @@ if (!$student) {
 $studentId = (int) $student["id"];
 
 // CSRF protection
-if (empty($_SESSION["csrf_token"])) {
+if (
+    !isset($_SESSION["csrf_token"]) ||
+    !is_string($_SESSION["csrf_token"])
+) {
     $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
 }
 
 $message = "";
 $error = "";
 
-// Get student's enrolled subjects
+// Get enrolled subjects
 $stmt = $pdo->prepare(
     "SELECT subjects.id, subjects.subject_name
      FROM student_subjects
@@ -42,121 +61,143 @@ $subjectIds = array_map(
     array_column($subjects, 'id')
 );
 
-// Handle form submissions
+// Handle POST requests
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
+    $csrfToken = $_POST["csrf_token"] ?? null;
+
     if (
-        !isset($_POST["csrf_token"]) ||
-        !hash_equals($_SESSION["csrf_token"], $_POST["csrf_token"])
+        !is_string($csrfToken) ||
+        !hash_equals($_SESSION["csrf_token"], $csrfToken)
     ) {
-        die("Invalid request. Please refresh the page.");
-    }
+        $error = "Invalid request. Please refresh the page.";
 
-    $action = $_POST["action"] ?? "";
+    } else {
 
-    // ADD GRADE
-    if ($action === "add") {
+        $action = $_POST["action"] ?? "";
 
-        $subjectId = (int) ($_POST["subject_id"] ?? 0);
-        $score = $_POST["score"] ?? "";
-        $gradeDate = $_POST["grade_date"] ?? "";
+        if (!in_array($action, ["add", "update", "delete"], true)) {
+            $error = "Invalid action.";
 
-        if (
-            !in_array($subjectId, $subjectIds, true) ||
-            !is_numeric($score) ||
-            $score < 0 ||
-            $score > 100 ||
-            !preg_match('/^\d{4}-\d{2}-\d{2}$/', $gradeDate) ||
-            !checkdate(
-                (int) substr($gradeDate, 5, 2),
-                (int) substr($gradeDate, 8, 2),
-                (int) substr($gradeDate, 0, 4)
-            ) ||
-            $gradeDate > date('Y-m-d')
-        ) {
-            $error = "Please enter valid grade information.";
-        } else {
+        } elseif ($action === "add" || $action === "update") {
 
-            $stmt = $pdo->prepare(
-                "INSERT INTO grades
-                 (student_id, subject_id, score, grade_date)
-                 VALUES (?, ?, ?, ?)"
+            $subjectId = filter_var(
+                $_POST["subject_id"] ?? null,
+                FILTER_VALIDATE_INT
             );
 
-            $stmt->execute([
-                $studentId,
-                $subjectId,
-                $score,
-                $gradeDate
-            ]);
+            $scoreRaw = $_POST["score"] ?? "";
+            $gradeDate = $_POST["grade_date"] ?? "";
 
-            header("Location: grades.php?status=added");
-            exit;
-        }
-    }
+            $validScore = is_scalar($scoreRaw)
+                && $scoreRaw !== ""
+                && is_numeric($scoreRaw)
+                && is_finite((float) $scoreRaw)
+                && (float) $scoreRaw >= 0
+                && (float) $scoreRaw <= 100;
 
-    // UPDATE GRADE
-    elseif ($action === "update") {
+            $validSubject = $subjectId !== false
+                && $subjectId !== null
+                && in_array((int) $subjectId, $subjectIds, true);
 
-        $gradeId = (int) ($_POST["grade_id"] ?? 0);
-        $subjectId = (int) ($_POST["subject_id"] ?? 0);
-        $score = $_POST["score"] ?? "";
-        $gradeDate = $_POST["grade_date"] ?? "";
+            $validGradeDate = validDate($gradeDate)
+                && $gradeDate <= date('Y-m-d');
 
-        if (
-            !in_array($subjectId, $subjectIds, true) ||
-            !is_numeric($score) ||
-            $score < 0 ||
-            $score > 100 ||
-            !preg_match('/^\d{4}-\d{2}-\d{2}$/', $gradeDate) ||
-            !checkdate(
-                (int) substr($gradeDate, 5, 2),
-                (int) substr($gradeDate, 8, 2),
-                (int) substr($gradeDate, 0, 4)
-            ) ||
-            $gradeDate > date('Y-m-d')
-        ) {
-            $error = "Please enter valid grade information.";
-        } else {
+            if (!$validSubject || !$validScore || !$validGradeDate) {
+                $error = "Please enter valid grade information.";
 
-            $stmt = $pdo->prepare(
-                "UPDATE grades
-                 SET subject_id = ?, score = ?, grade_date = ?
-                 WHERE id = ? AND student_id = ?"
+            } elseif ($action === "add") {
+
+                $stmt = $pdo->prepare(
+                    "INSERT INTO grades
+                     (student_id, subject_id, score, grade_date)
+                     VALUES (?, ?, ?, ?)"
+                );
+
+                $stmt->execute([
+                    $studentId,
+                    (int) $subjectId,
+                    (float) $scoreRaw,
+                    $gradeDate
+                ]);
+
+                header("Location: grades.php?status=added");
+                exit;
+
+            } else {
+
+                $gradeId = filter_var(
+                    $_POST["grade_id"] ?? null,
+                    FILTER_VALIDATE_INT
+                );
+
+                if (!$gradeId || $gradeId < 1) {
+                    $error = "Invalid grade selected.";
+                } else {
+
+                    // Check that the grade belongs to this student
+                    $stmt = $pdo->prepare(
+                        "SELECT id FROM grades
+                         WHERE id = ? AND student_id = ?"
+                    );
+                    $stmt->execute([$gradeId, $studentId]);
+
+                    if (!$stmt->fetch()) {
+                        $error = "Grade not found or access denied.";
+                    } else {
+
+                        $stmt = $pdo->prepare(
+                            "UPDATE grades
+                             SET subject_id = ?, score = ?, grade_date = ?
+                             WHERE id = ? AND student_id = ?"
+                        );
+
+                        $stmt->execute([
+                            (int) $subjectId,
+                            (float) $scoreRaw,
+                            $gradeDate,
+                            $gradeId,
+                            $studentId
+                        ]);
+
+                        header("Location: grades.php?status=updated");
+                        exit;
+                    }
+                }
+            }
+
+        } elseif ($action === "delete") {
+
+            $gradeId = filter_var(
+                $_POST["grade_id"] ?? null,
+                FILTER_VALIDATE_INT
             );
 
-            $stmt->execute([
-                $subjectId,
-                $score,
-                $gradeDate,
-                $gradeId,
-                $studentId
-            ]);
+            if (!$gradeId || $gradeId < 1) {
+                $error = "Invalid grade selected.";
+            } else {
 
-            header("Location: grades.php?status=updated");
-            exit;
+                $stmt = $pdo->prepare(
+                    "DELETE FROM grades
+                     WHERE id = ? AND student_id = ?"
+                );
+
+                $stmt->execute([$gradeId, $studentId]);
+
+                if ($stmt->rowCount() > 0) {
+                    header("Location: grades.php?status=deleted");
+                    exit;
+                } else {
+                    $error = "Grade not found or already deleted.";
+                }
+            }
         }
-    }
-
-    // DELETE GRADE
-    elseif ($action === "delete") {
-
-        $gradeId = (int) ($_POST["grade_id"] ?? 0);
-
-        $stmt = $pdo->prepare(
-            "DELETE FROM grades
-             WHERE id = ? AND student_id = ?"
-        );
-
-        $stmt->execute([$gradeId, $studentId]);
-
-        header("Location: grades.php?status=deleted");
-        exit;
     }
 }
 
 // Status messages
-if (isset($_GET["status"])) {
+if (isset($_GET["status"]) && is_string($_GET["status"])) {
+
     $statuses = [
         "added" => "Grade added successfully!",
         "updated" => "Grade updated successfully!",
@@ -171,50 +212,60 @@ $editGrade = null;
 
 if (isset($_GET["edit"])) {
 
-    $editId = (int) $_GET["edit"];
+    $editId = filter_var($_GET["edit"], FILTER_VALIDATE_INT);
 
-    $stmt = $pdo->prepare(
-        "SELECT *
-         FROM grades
-         WHERE id = ? AND student_id = ?"
-    );
+    if ($editId && $editId > 0) {
 
-    $stmt->execute([$editId, $studentId]);
-    $editGrade = $stmt->fetch(PDO::FETCH_ASSOC);
+        $stmt = $pdo->prepare(
+            "SELECT *
+             FROM grades
+             WHERE id = ? AND student_id = ?"
+        );
+
+        $stmt->execute([$editId, $studentId]);
+        $editGrade = $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    if (!$editGrade) {
+        $error = "Grade not found.";
+    }
 }
 
-// SEARCH AND FILTER PARAMETERS
-$search = trim($_GET["search"] ?? "");
+// Search and filter parameters
+$search = $_GET["search"] ?? "";
 $dateFrom = $_GET["date_from"] ?? "";
 $dateTo = $_GET["date_to"] ?? "";
 $sort = $_GET["sort"] ?? "newest";
 
-// Validate dates
-if (
-    $dateFrom !== "" &&
-    (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom) ||
-     !checkdate(
-         (int) substr($dateFrom, 5, 2),
-         (int) substr($dateFrom, 8, 2),
-         (int) substr($dateFrom, 0, 4)
-     ))
-) {
+$search = is_string($search) ? trim($search) : "";
+$dateFrom = is_string($dateFrom) ? $dateFrom : "";
+$dateTo = is_string($dateTo) ? $dateTo : "";
+$sort = is_string($sort) ? $sort : "newest";
+
+if (strlen($search) > 150) {
+    $search = substr($search, 0, 150);
+}
+
+if ($dateFrom !== "" && !validDate($dateFrom)) {
     $dateFrom = "";
 }
 
-if (
-    $dateTo !== "" &&
-    (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo) ||
-     !checkdate(
-         (int) substr($dateTo, 5, 2),
-         (int) substr($dateTo, 8, 2),
-         (int) substr($dateTo, 0, 4)
-     ))
-) {
+if ($dateTo !== "" && !validDate($dateTo)) {
     $dateTo = "";
 }
 
-// Validate sorting option
+// Check date range
+if (
+    $dateFrom !== "" &&
+    $dateTo !== "" &&
+    $dateFrom > $dateTo
+) {
+    $dateFrom = "";
+    $dateTo = "";
+    $error = "Invalid date range. Please select the correct dates.";
+}
+
+// Allowed sorting options
 $allowedSorts = [
     "newest" => "grades.grade_date DESC, grades.id DESC",
     "oldest" => "grades.grade_date ASC, grades.id ASC",
@@ -244,19 +295,16 @@ $sql = "
 
 $params = [$studentId, $studentId];
 
-// Search by subject name
 if ($search !== "") {
     $sql .= " AND subjects.subject_name LIKE ?";
     $params[] = "%" . $search . "%";
 }
 
-// Filter from date
 if ($dateFrom !== "") {
     $sql .= " AND grades.grade_date >= ?";
     $params[] = $dateFrom;
 }
 
-// Filter to date
 if ($dateTo !== "") {
     $sql .= " AND grades.grade_date <= ?";
     $params[] = $dateTo;
@@ -268,7 +316,7 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $grades = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Calculate overall average (independent of filters)
+// Overall average
 $stmt = $pdo->prepare(
     "SELECT AVG(score)
      FROM grades
@@ -282,12 +330,13 @@ $average = $average !== null
     ? round((float) $average, 1)
     : 0;
 
-// Count all grades
+// Total grades
 $stmt = $pdo->prepare(
     "SELECT COUNT(*)
      FROM grades
      WHERE student_id = ?"
 );
+
 $stmt->execute([$studentId]);
 $totalGrades = (int) $stmt->fetchColumn();
 ?>
@@ -570,50 +619,41 @@ $totalGrades = (int) $stmt->fetchColumn();
     </section>
 
     <?php if ($message): ?>
-        <div class="message">
-            <?= htmlspecialchars($message) ?>
-        </div>
+        <div class="message"><?= e($message) ?></div>
     <?php endif; ?>
 
     <?php if ($error): ?>
-        <div class="error">
-            <?= htmlspecialchars($error) ?>
-        </div>
+        <div class="error"><?= e($error) ?></div>
     <?php endif; ?>
 
     <section class="summary">
 
         <div class="summary-card">
             <span>Average Score</span>
-            <h2><?= $average ?>%</h2>
+            <h2><?= e($average) ?>%</h2>
         </div>
 
         <div class="summary-card">
             <span>Total Grades</span>
-            <h2><?= $totalGrades ?></h2>
+            <h2><?= e($totalGrades) ?></h2>
         </div>
 
     </section>
 
     <section class="form-section">
 
-        <h2>
-            <?= $editGrade ? "Edit Grade" : "Add New Grade" ?>
-        </h2>
+        <h2><?= $editGrade ? "Edit Grade" : "Add New Grade" ?></h2>
 
         <?php if (count($subjects) > 0): ?>
 
             <form method="POST" action="grades.php">
 
-                <input type="hidden" name="csrf_token"
-                       value="<?= htmlspecialchars($_SESSION["csrf_token"]) ?>">
+                <input type="hidden" name="csrf_token" value="<?= e($_SESSION["csrf_token"]) ?>">
 
-                <input type="hidden" name="action"
-                       value="<?= $editGrade ? "update" : "add" ?>">
+                <input type="hidden" name="action" value="<?= $editGrade ? "update" : "add" ?>">
 
                 <?php if ($editGrade): ?>
-                    <input type="hidden" name="grade_id"
-                           value="<?= (int) $editGrade["id"] ?>">
+                    <input type="hidden" name="grade_id" value="<?= (int) $editGrade["id"] ?>">
                 <?php endif; ?>
 
                 <div class="form-group">
@@ -625,11 +665,9 @@ $totalGrades = (int) $stmt->fetchColumn();
                         <?php foreach ($subjects as $subject): ?>
                             <option
                                 value="<?= (int) $subject["id"] ?>"
-                                <?= $editGrade &&
-                                    (int) $editGrade["subject_id"] === (int) $subject["id"]
-                                    ? "selected" : "" ?>
+                                <?= $editGrade && (int) $editGrade["subject_id"] === (int) $subject["id"] ? "selected" : "" ?>
                             >
-                                <?= htmlspecialchars($subject["subject_name"]) ?>
+                                <?= e($subject["subject_name"]) ?>
                             </option>
                         <?php endforeach; ?>
 
@@ -647,9 +685,7 @@ $totalGrades = (int) $stmt->fetchColumn();
                         max="100"
                         step="0.01"
                         placeholder="Enter your score"
-                        value="<?= $editGrade
-                            ? htmlspecialchars((string) $editGrade["score"])
-                            : "" ?>"
+                        value="<?= $editGrade ? e($editGrade["score"]) : "" ?>"
                         required
                     >
                 </div>
@@ -662,9 +698,7 @@ $totalGrades = (int) $stmt->fetchColumn();
                         id="grade_date"
                         name="grade_date"
                         max="<?= date('Y-m-d') ?>"
-                        value="<?= $editGrade
-                            ? htmlspecialchars($editGrade["grade_date"])
-                            : date('Y-m-d') ?>"
+                        value="<?= $editGrade ? e($editGrade["grade_date"]) : date('Y-m-d') ?>"
                         required
                     >
                 </div>
@@ -690,7 +724,6 @@ $totalGrades = (int) $stmt->fetchColumn();
 
     </section>
 
-    <!-- SEARCH AND FILTER -->
     <section class="filter-section">
 
         <h2>Search and Filter Grades</h2>
@@ -704,7 +737,7 @@ $totalGrades = (int) $stmt->fetchColumn();
                     id="search"
                     name="search"
                     placeholder="Search subject..."
-                    value="<?= htmlspecialchars($search) ?>"
+                    value="<?= e($search) ?>"
                 >
             </div>
 
@@ -714,7 +747,7 @@ $totalGrades = (int) $stmt->fetchColumn();
                     type="date"
                     id="date_from"
                     name="date_from"
-                    value="<?= htmlspecialchars($dateFrom) ?>"
+                    value="<?= e($dateFrom) ?>"
                 >
             </div>
 
@@ -724,35 +757,23 @@ $totalGrades = (int) $stmt->fetchColumn();
                     type="date"
                     id="date_to"
                     name="date_to"
-                    value="<?= htmlspecialchars($dateTo) ?>"
+                    value="<?= e($dateTo) ?>"
                 >
             </div>
 
             <div class="form-group">
                 <label for="sort">Sort By</label>
                 <select name="sort" id="sort">
-                    <option value="newest" <?= $sort === "newest" ? "selected" : "" ?>>
-                        Newest
-                    </option>
-                    <option value="oldest" <?= $sort === "oldest" ? "selected" : "" ?>>
-                        Oldest
-                    </option>
-                    <option value="highest" <?= $sort === "highest" ? "selected" : "" ?>>
-                        Highest Score
-                    </option>
-                    <option value="lowest" <?= $sort === "lowest" ? "selected" : "" ?>>
-                        Lowest Score
-                    </option>
+                    <option value="newest" <?= $sort === "newest" ? "selected" : "" ?>>Newest</option>
+                    <option value="oldest" <?= $sort === "oldest" ? "selected" : "" ?>>Oldest</option>
+                    <option value="highest" <?= $sort === "highest" ? "selected" : "" ?>>Highest Score</option>
+                    <option value="lowest" <?= $sort === "lowest" ? "selected" : "" ?>>Lowest Score</option>
                 </select>
             </div>
 
-            <button type="submit" class="search-button">
-                Search
-            </button>
+            <button type="submit" class="search-button">Search</button>
 
-            <a href="grades.php" class="reset-button">
-                Reset
-            </a>
+            <a href="grades.php" class="reset-button">Reset</a>
 
         </form>
 
@@ -784,23 +805,14 @@ $totalGrades = (int) $stmt->fetchColumn();
                         <?php foreach ($grades as $grade): ?>
 
                             <tr>
-                                <td>
-                                    <?= htmlspecialchars($grade["subject_name"]) ?>
-                                </td>
-
-                                <td>
-                                    <?= htmlspecialchars((string) $grade["score"]) ?>%
-                                </td>
-
-                                <td>
-                                    <?= htmlspecialchars($grade["grade_date"]) ?>
-                                </td>
+                                <td><?= e($grade["subject_name"]) ?></td>
+                                <td><?= e($grade["score"]) ?>%</td>
+                                <td><?= e($grade["grade_date"]) ?></td>
 
                                 <td>
                                     <div class="actions">
 
-                                        <a class="edit"
-                                           href="grades.php?edit=<?= (int) $grade["id"] ?>">
+                                        <a class="edit" href="grades.php?edit=<?= (int) $grade["id"] ?>">
                                             Edit
                                         </a>
 
@@ -808,18 +820,11 @@ $totalGrades = (int) $stmt->fetchColumn();
                                               action="grades.php"
                                               onsubmit="return confirm('Are you sure you want to delete this grade?');">
 
-                                            <input type="hidden" name="csrf_token"
-                                                   value="<?= htmlspecialchars($_SESSION["csrf_token"]) ?>">
+                                            <input type="hidden" name="csrf_token" value="<?= e($_SESSION["csrf_token"]) ?>">
+                                            <input type="hidden" name="action" value="delete">
+                                            <input type="hidden" name="grade_id" value="<?= (int) $grade["id"] ?>">
 
-                                            <input type="hidden" name="action"
-                                                   value="delete">
-
-                                            <input type="hidden" name="grade_id"
-                                                   value="<?= (int) $grade["id"] ?>">
-
-                                            <button type="submit" class="delete">
-                                                Delete
-                                            </button>
+                                            <button type="submit" class="delete">Delete</button>
 
                                         </form>
 
