@@ -15,9 +15,35 @@ if (!$student) {
 
 $studentId = (int) $student["id"];
 
-// Получаем только предметы, добавленные этим студентом
+// Получаем параметры поиска и фильтра
+$search = trim($_GET["search"] ?? "");
+$semesterFilter = $_GET["semester"] ?? "";
+
+// Проверяем корректность номера семестра
+if (
+    $semesterFilter !== "" &&
+    (!ctype_digit((string) $semesterFilter) ||
+     (int) $semesterFilter < 1 ||
+     (int) $semesterFilter > 20)
+) {
+    $semesterFilter = "";
+}
+
+// Получаем все предметы студента для списка семестров
 $stmt = $pdo->prepare(
-    "SELECT
+    "SELECT DISTINCT subjects.semester
+     FROM student_subjects
+     INNER JOIN subjects
+        ON student_subjects.subject_id = subjects.id
+     WHERE student_subjects.student_id = ?
+     ORDER BY subjects.semester"
+);
+$stmt->execute([$studentId]);
+$semesters = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+// Формируем запрос предметов
+$sql = "
+    SELECT
         subjects.id,
         subjects.subject_name,
         subjects.subject_code,
@@ -27,22 +53,54 @@ $stmt = $pdo->prepare(
         subjects.assessment_type,
         subjects.description,
         subjects.owner_student_id
+    FROM student_subjects
+    INNER JOIN subjects
+        ON student_subjects.subject_id = subjects.id
+    WHERE student_subjects.student_id = ?
+";
+
+$params = [$studentId];
+
+// Поиск по названию или коду предмета
+if ($search !== "") {
+    $sql .= "
+        AND (
+            subjects.subject_name LIKE ?
+            OR subjects.subject_code LIKE ?
+        )
+    ";
+
+    $params[] = "%" . $search . "%";
+    $params[] = "%" . $search . "%";
+}
+
+// Фильтр по семестру
+if ($semesterFilter !== "") {
+    $sql .= " AND subjects.semester = ?";
+    $params[] = (int) $semesterFilter;
+}
+
+$sql .= " ORDER BY subjects.semester, subjects.subject_name";
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$subjects = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Считаем общее количество предметов и кредитов студента
+$stmt = $pdo->prepare(
+    "SELECT
+        COUNT(subjects.id) AS subject_count,
+        COALESCE(SUM(subjects.credits), 0) AS total_credits
      FROM student_subjects
      INNER JOIN subjects
         ON student_subjects.subject_id = subjects.id
-     WHERE student_subjects.student_id = ?
-     ORDER BY subjects.semester, subjects.subject_name"
+     WHERE student_subjects.student_id = ?"
 );
-
 $stmt->execute([$studentId]);
-$subjects = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$stats = $stmt->fetch(PDO::FETCH_ASSOC);
 
-// Считаем общее количество кредитов
-$totalCredits = 0;
-
-foreach ($subjects as $subject) {
-    $totalCredits += (int) $subject["credits"];
-}
+$totalSubjects = (int) $stats["subject_count"];
+$totalCredits = (int) $stats["total_credits"];
 ?>
 
 <!DOCTYPE html>
@@ -50,6 +108,7 @@ foreach ($subjects as $subject) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>My Subjects | StudentSpace</title>
 
     <style>
@@ -125,7 +184,7 @@ foreach ($subjects as $subject) {
         .stats {
             display: flex;
             gap: 15px;
-            margin-bottom: 30px;
+            margin-bottom: 25px;
             flex-wrap: wrap;
         }
 
@@ -147,6 +206,76 @@ foreach ($subjects as $subject) {
         .stat span {
             color: #777;
             font-size: 14px;
+        }
+
+        .filter-box {
+            background: white;
+            padding: 22px;
+            border-radius: 16px;
+            margin-bottom: 25px;
+            box-shadow: 0 5px 20px rgba(0,0,0,0.04);
+        }
+
+        .filter-box h2 {
+            font-size: 19px;
+            margin-bottom: 17px;
+        }
+
+        .filter-form {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .filter-form input,
+        .filter-form select {
+            flex: 1;
+            min-width: 180px;
+            padding: 12px 14px;
+            border: 1px solid #ddd;
+            border-radius: 9px;
+            font-size: 14px;
+            outline: none;
+        }
+
+        .filter-form input:focus,
+        .filter-form select:focus {
+            border-color: #7657d5;
+        }
+
+        .search-button,
+        .reset-button {
+            padding: 12px 20px;
+            border: none;
+            border-radius: 9px;
+            text-decoration: none;
+            font-size: 14px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        .search-button {
+            background: #7657d5;
+            color: white;
+        }
+
+        .search-button:hover {
+            background: #6243bd;
+        }
+
+        .reset-button {
+            background: #eeeaf8;
+            color: #7657d5;
+        }
+
+        .reset-button:hover {
+            background: #e1daf5;
+        }
+
+        .results-info {
+            color: #777;
+            font-size: 14px;
+            margin-bottom: 18px;
         }
 
         .subjects {
@@ -223,6 +352,15 @@ foreach ($subjects as $subject) {
             .top {
                 align-items: flex-start;
             }
+
+            .filter-form {
+                flex-direction: column;
+            }
+
+            .filter-form input,
+            .filter-form select {
+                width: 100%;
+            }
         }
     </style>
 </head>
@@ -231,7 +369,7 @@ foreach ($subjects as $subject) {
 
 <header>
     <div class="logo">StudentSpace</div>
-    <a href="dashboard.php">Dashboard</a>
+    <a href="dashboard.php">← Back to Dashboard</a>
 </header>
 
 <main>
@@ -251,7 +389,7 @@ foreach ($subjects as $subject) {
 
     <div class="stats">
         <div class="stat">
-            <strong><?= count($subjects) ?></strong>
+            <strong><?= $totalSubjects ?></strong>
             <span>My Subjects</span>
         </div>
 
@@ -260,6 +398,52 @@ foreach ($subjects as $subject) {
             <span>Total Credits</span>
         </div>
     </div>
+
+    <!-- Search and Filter -->
+    <section class="filter-box">
+
+        <h2>Search and Filter Subjects</h2>
+
+        <form method="GET" action="subjects.php" class="filter-form">
+
+            <input
+                type="text"
+                name="search"
+                placeholder="Search by subject name or code..."
+                value="<?= htmlspecialchars($search) ?>"
+            >
+
+            <select name="semester">
+                <option value="">All Semesters</option>
+
+                <?php foreach ($semesters as $semester): ?>
+                    <option
+                        value="<?= (int) $semester ?>"
+                        <?= (string) $semesterFilter === (string) $semester
+                            ? "selected"
+                            : "" ?>
+                    >
+                        Semester <?= (int) $semester ?>
+                    </option>
+                <?php endforeach; ?>
+
+            </select>
+
+            <button type="submit" class="search-button">
+                Search
+            </button>
+
+            <a href="subjects.php" class="reset-button">
+                Reset
+            </a>
+
+        </form>
+
+    </section>
+
+    <p class="results-info">
+        Showing <?= count($subjects) ?> of <?= $totalSubjects ?> subjects.
+    </p>
 
     <?php if (count($subjects) > 0): ?>
 
@@ -328,12 +512,26 @@ foreach ($subjects as $subject) {
     <?php else: ?>
 
         <div class="empty">
-            You haven't added any subjects yet.
 
-            <br><br>
+            <?php if ($search !== "" || $semesterFilter !== ""): ?>
 
-            Click the "Add Subjects" button to choose courses
-            from the catalog or create your own subject.
+                No subjects found matching your search or filter.
+
+                <br><br>
+
+                Try changing your search or click Reset.
+
+            <?php else: ?>
+
+                You haven't added any subjects yet.
+
+                <br><br>
+
+                Click the "Add Subjects" button to choose courses
+                from the catalog or create your own subject.
+
+            <?php endif; ?>
+
         </div>
 
     <?php endif; ?>
