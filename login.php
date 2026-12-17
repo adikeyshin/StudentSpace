@@ -22,15 +22,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         !hash_equals($_SESSION["login_csrf_token"], $csrfToken)
     ) {
         $error = "Invalid request. Please refresh the page.";
+
     } elseif ($email === "" || $password === "") {
         $error = "Please fill in all fields.";
+
     } elseif (
         strlen($email) > 254 ||
         strlen($password) > 4096
     ) {
         $error = "The entered information is too long.";
+
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $error = "Please enter a valid email address.";
+
     } else {
 
         $stmt = $pdo->prepare(
@@ -54,7 +58,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $_SESSION["user_email"] = $user["email"];
             $_SESSION["user_role"] = $user["role"];
 
-            header("Location: index.php");
+            // Open the personal student dashboard after login
+            header("Location: student/dashboard.php");
             exit;
 
         } else {
