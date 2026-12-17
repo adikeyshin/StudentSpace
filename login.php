@@ -1,29 +1,53 @@
 <?php
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
 require_once 'config/database.php';
 
 $error = "";
 
+if (empty($_SESSION["login_csrf_token"])) {
+    $_SESSION["login_csrf_token"] = bin2hex(random_bytes(32));
+}
+
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
+
     $email = trim($_POST["email"] ?? "");
     $password = $_POST["password"] ?? "";
+    $csrfToken = $_POST["csrf_token"] ?? "";
 
-    if ($email === "" || $password === "") {
+    if (
+        !is_string($csrfToken) ||
+        !hash_equals($_SESSION["login_csrf_token"], $csrfToken)
+    ) {
+        $error = "Invalid request. Please refresh the page.";
+    } elseif ($email === "" || $password === "") {
         $error = "Please fill in all fields.";
+    } elseif (
+        strlen($email) > 254 ||
+        strlen($password) > 4096
+    ) {
+        $error = "The entered information is too long.";
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $error = "Please enter a valid email address.";
     } else {
+
         $stmt = $pdo->prepare(
             "SELECT id, name, email, password, role
              FROM users
-             WHERE email = ?"
+             WHERE email = ?
+             LIMIT 1"
         );
 
         $stmt->execute([$email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($user && password_verify($password, $user["password"])) {
+
             session_regenerate_id(true);
+
+            unset($_SESSION["login_csrf_token"]);
 
             $_SESSION["user_id"] = $user["id"];
             $_SESSION["user_name"] = $user["name"];
@@ -32,6 +56,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
             header("Location: index.php");
             exit;
+
         } else {
             $error = "Incorrect email or password.";
         }
@@ -44,7 +69,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Login | StudentSpace</title>
+
     <link rel="stylesheet" href="assets/css/style.css">
 
     <style>
@@ -116,26 +143,38 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
     <?php if ($error): ?>
         <div class="message">
-            <?= htmlspecialchars($error) ?>
+            <?= htmlspecialchars($error, ENT_QUOTES, 'UTF-8') ?>
         </div>
     <?php endif; ?>
 
     <form method="POST" action="">
 
-        <label>Email Address</label>
         <input
-            type="email"
-            name="email"
-            required
-            placeholder="Enter your email"
+            type="hidden"
+            name="csrf_token"
+            value="<?= htmlspecialchars($_SESSION["login_csrf_token"], ENT_QUOTES, 'UTF-8') ?>"
         >
 
-        <label>Password</label>
+        <label for="email">Email Address</label>
+        <input
+            type="email"
+            id="email"
+            name="email"
+            required
+            maxlength="254"
+            placeholder="Enter your email"
+            autocomplete="email"
+        >
+
+        <label for="password">Password</label>
         <input
             type="password"
+            id="password"
             name="password"
             required
+            maxlength="4096"
             placeholder="Enter your password"
+            autocomplete="current-password"
         >
 
         <button type="submit">Login</button>
