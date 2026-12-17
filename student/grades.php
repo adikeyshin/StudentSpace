@@ -183,27 +183,92 @@ if (isset($_GET["edit"])) {
     $editGrade = $stmt->fetch(PDO::FETCH_ASSOC);
 }
 
-// Get all grades
-$stmt = $pdo->prepare(
-    "SELECT
+// SEARCH AND FILTER PARAMETERS
+$search = trim($_GET["search"] ?? "");
+$dateFrom = $_GET["date_from"] ?? "";
+$dateTo = $_GET["date_to"] ?? "";
+$sort = $_GET["sort"] ?? "newest";
+
+// Validate dates
+if (
+    $dateFrom !== "" &&
+    (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom) ||
+     !checkdate(
+         (int) substr($dateFrom, 5, 2),
+         (int) substr($dateFrom, 8, 2),
+         (int) substr($dateFrom, 0, 4)
+     ))
+) {
+    $dateFrom = "";
+}
+
+if (
+    $dateTo !== "" &&
+    (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo) ||
+     !checkdate(
+         (int) substr($dateTo, 5, 2),
+         (int) substr($dateTo, 8, 2),
+         (int) substr($dateTo, 0, 4)
+     ))
+) {
+    $dateTo = "";
+}
+
+// Validate sorting option
+$allowedSorts = [
+    "newest" => "grades.grade_date DESC, grades.id DESC",
+    "oldest" => "grades.grade_date ASC, grades.id ASC",
+    "highest" => "grades.score DESC, grades.grade_date DESC",
+    "lowest" => "grades.score ASC, grades.grade_date DESC"
+];
+
+if (!isset($allowedSorts[$sort])) {
+    $sort = "newest";
+}
+
+// Build grade history query
+$sql = "
+    SELECT
         grades.id,
         grades.score,
         grades.grade_date,
         subjects.subject_name
-     FROM grades
-     INNER JOIN subjects
+    FROM grades
+    INNER JOIN subjects
         ON grades.subject_id = subjects.id
-     INNER JOIN student_subjects
+    INNER JOIN student_subjects
         ON student_subjects.subject_id = subjects.id
-     WHERE grades.student_id = ?
-       AND student_subjects.student_id = ?
-     ORDER BY grades.grade_date DESC, grades.id DESC"
-);
+    WHERE grades.student_id = ?
+      AND student_subjects.student_id = ?
+";
 
-$stmt->execute([$studentId, $studentId]);
+$params = [$studentId, $studentId];
+
+// Search by subject name
+if ($search !== "") {
+    $sql .= " AND subjects.subject_name LIKE ?";
+    $params[] = "%" . $search . "%";
+}
+
+// Filter from date
+if ($dateFrom !== "") {
+    $sql .= " AND grades.grade_date >= ?";
+    $params[] = $dateFrom;
+}
+
+// Filter to date
+if ($dateTo !== "") {
+    $sql .= " AND grades.grade_date <= ?";
+    $params[] = $dateTo;
+}
+
+$sql .= " ORDER BY " . $allowedSorts[$sort];
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
 $grades = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Calculate average
+// Calculate overall average (independent of filters)
 $stmt = $pdo->prepare(
     "SELECT AVG(score)
      FROM grades
@@ -216,6 +281,15 @@ $average = $stmt->fetchColumn();
 $average = $average !== null
     ? round((float) $average, 1)
     : 0;
+
+// Count all grades
+$stmt = $pdo->prepare(
+    "SELECT COUNT(*)
+     FROM grades
+     WHERE student_id = ?"
+);
+$stmt->execute([$studentId]);
+$totalGrades = (int) $stmt->fetchColumn();
 ?>
 
 <!DOCTYPE html>
@@ -276,25 +350,35 @@ $average = $average !== null
         }
 
         .summary {
+            display: flex;
+            gap: 20px;
+            flex-wrap: wrap;
+            margin-bottom: 25px;
+        }
+
+        .summary-card {
             background: white;
             padding: 22px;
             border-radius: 15px;
-            margin-bottom: 25px;
+            flex: 1;
+            min-width: 180px;
             box-shadow: 0 5px 20px rgba(0,0,0,0.04);
         }
 
-        .summary span {
+        .summary-card span {
             color: #777;
         }
 
-        .summary h2 {
+        .summary-card h2 {
             color: #7657d5;
             font-size: 30px;
             margin-top: 8px;
+            margin-bottom: 0;
         }
 
         .form-section,
-        .grades-section {
+        .grades-section,
+        .filter-section {
             background: white;
             padding: 25px;
             border-radius: 16px;
@@ -325,6 +409,11 @@ $average = $average !== null
             font-size: 15px;
         }
 
+        input:focus, select:focus {
+            outline: none;
+            border-color: #7657d5;
+        }
+
         button, .cancel {
             display: inline-block;
             border: none;
@@ -336,12 +425,12 @@ $average = $average !== null
             text-decoration: none;
         }
 
-        .submit {
+        .submit, .search-button {
             background: #7657d5;
             color: white;
         }
 
-        .submit:hover {
+        .submit:hover, .search-button:hover {
             background: #6243bd;
         }
 
@@ -365,6 +454,35 @@ $average = $average !== null
             padding: 14px;
             border-radius: 9px;
             margin-bottom: 20px;
+        }
+
+        .filter-form {
+            display: grid;
+            grid-template-columns: 2fr 1fr 1fr 1fr auto auto;
+            gap: 12px;
+            align-items: end;
+        }
+
+        .filter-form .form-group {
+            margin-bottom: 0;
+        }
+
+        .reset-button {
+            display: inline-block;
+            background: #eeeaf8;
+            color: #7657d5;
+            padding: 13px 18px;
+            border-radius: 9px;
+            text-decoration: none;
+            font-size: 14px;
+            font-weight: bold;
+            text-align: center;
+        }
+
+        .results-info {
+            color: #777;
+            font-size: 14px;
+            margin-bottom: 18px;
         }
 
         table {
@@ -411,6 +529,12 @@ $average = $average !== null
             line-height: 1.6;
         }
 
+        @media (max-width: 900px) {
+            .filter-form {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
         @media (max-width: 650px) {
             .table-wrapper {
                 overflow-x: auto;
@@ -418,6 +542,14 @@ $average = $average !== null
 
             table {
                 min-width: 600px;
+            }
+
+            .filter-form {
+                grid-template-columns: 1fr;
+            }
+
+            header {
+                padding: 18px 5%;
             }
         }
     </style>
@@ -450,8 +582,17 @@ $average = $average !== null
     <?php endif; ?>
 
     <section class="summary">
-        <span>Average Score</span>
-        <h2><?= $average ?>%</h2>
+
+        <div class="summary-card">
+            <span>Average Score</span>
+            <h2><?= $average ?>%</h2>
+        </div>
+
+        <div class="summary-card">
+            <span>Total Grades</span>
+            <h2><?= $totalGrades ?></h2>
+        </div>
+
     </section>
 
     <section class="form-section">
@@ -549,9 +690,81 @@ $average = $average !== null
 
     </section>
 
+    <!-- SEARCH AND FILTER -->
+    <section class="filter-section">
+
+        <h2>Search and Filter Grades</h2>
+
+        <form method="GET" action="grades.php" class="filter-form">
+
+            <div class="form-group">
+                <label for="search">Subject</label>
+                <input
+                    type="text"
+                    id="search"
+                    name="search"
+                    placeholder="Search subject..."
+                    value="<?= htmlspecialchars($search) ?>"
+                >
+            </div>
+
+            <div class="form-group">
+                <label for="date_from">From Date</label>
+                <input
+                    type="date"
+                    id="date_from"
+                    name="date_from"
+                    value="<?= htmlspecialchars($dateFrom) ?>"
+                >
+            </div>
+
+            <div class="form-group">
+                <label for="date_to">To Date</label>
+                <input
+                    type="date"
+                    id="date_to"
+                    name="date_to"
+                    value="<?= htmlspecialchars($dateTo) ?>"
+                >
+            </div>
+
+            <div class="form-group">
+                <label for="sort">Sort By</label>
+                <select name="sort" id="sort">
+                    <option value="newest" <?= $sort === "newest" ? "selected" : "" ?>>
+                        Newest
+                    </option>
+                    <option value="oldest" <?= $sort === "oldest" ? "selected" : "" ?>>
+                        Oldest
+                    </option>
+                    <option value="highest" <?= $sort === "highest" ? "selected" : "" ?>>
+                        Highest Score
+                    </option>
+                    <option value="lowest" <?= $sort === "lowest" ? "selected" : "" ?>>
+                        Lowest Score
+                    </option>
+                </select>
+            </div>
+
+            <button type="submit" class="search-button">
+                Search
+            </button>
+
+            <a href="grades.php" class="reset-button">
+                Reset
+            </a>
+
+        </form>
+
+    </section>
+
     <section class="grades-section">
 
         <h2>My Grade History</h2>
+
+        <p class="results-info">
+            Showing <?= count($grades) ?> of <?= $totalGrades ?> grades.
+        </p>
 
         <?php if (count($grades) > 0): ?>
 
@@ -623,7 +836,7 @@ $average = $average !== null
         <?php else: ?>
 
             <p class="empty">
-                You don't have any grades yet. Add your first grade above.
+                No grades found. Try changing your search or filters.
             </p>
 
         <?php endif; ?>
