@@ -18,23 +18,36 @@ if (!$student) {
     die("Student profile not found.");
 }
 
-$studentId = $student["id"];
+$studentId = (int) $student["id"];
+
+// Count enrolled subjects and calculate total credits
+$stmt = $pdo->prepare(
+    "SELECT
+        COUNT(subjects.id) AS subject_count,
+        COALESCE(SUM(subjects.credits), 0) AS total_credits
+     FROM student_subjects
+     INNER JOIN subjects
+        ON student_subjects.subject_id = subjects.id
+     WHERE student_subjects.student_id = ?"
+);
+$stmt->execute([$studentId]);
+$subjectStats = $stmt->fetch(PDO::FETCH_ASSOC);
+
+$subjectCount = (int) $subjectStats["subject_count"];
+$totalCredits = (int) $subjectStats["total_credits"];
 
 // Calculate average score
 $stmt = $pdo->prepare(
-    "SELECT AVG(score) FROM grades WHERE student_id = ?"
-);
-$stmt->execute([$studentId]);
-$averageScore = $stmt->fetchColumn();
-
-// Count subjects
-$stmt = $pdo->prepare(
-    "SELECT COUNT(DISTINCT subject_id)
+    "SELECT AVG(score)
      FROM grades
      WHERE student_id = ?"
 );
 $stmt->execute([$studentId]);
-$subjectCount = $stmt->fetchColumn();
+$averageScore = $stmt->fetchColumn();
+
+$averageScore = $averageScore !== null
+    ? round((float) $averageScore, 1)
+    : 0;
 
 // Calculate attendance
 $stmt = $pdo->prepare(
@@ -54,20 +67,23 @@ $attendanceRate = $totalAttendance > 0
     ? round(($attended / $totalAttendance) * 100)
     : 0;
 
-$averageScore = $averageScore !== null
-    ? round((float) $averageScore, 1)
-    : 0;
-
-// Get recent grades
+// Get recent grades only from student's enrolled subjects
 $stmt = $pdo->prepare(
-    "SELECT subjects.subject_name, grades.score, grades.grade_date
+    "SELECT
+        subjects.subject_name,
+        grades.score,
+        grades.grade_date
      FROM grades
-     INNER JOIN subjects ON grades.subject_id = subjects.id
+     INNER JOIN subjects
+        ON grades.subject_id = subjects.id
+     INNER JOIN student_subjects
+        ON student_subjects.subject_id = subjects.id
      WHERE grades.student_id = ?
-     ORDER BY grades.grade_date DESC
+       AND student_subjects.student_id = ?
+     ORDER BY grades.grade_date DESC, grades.id DESC
      LIMIT 5"
 );
-$stmt->execute([$studentId]);
+$stmt->execute([$studentId, $studentId]);
 $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
 ?>
 
@@ -139,14 +155,14 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         .cards {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
+            grid-template-columns: repeat(4, 1fr);
             gap: 20px;
-            margin-bottom: 35px;
+            margin-bottom: 25px;
         }
 
         .card {
             background: white;
-            padding: 27px;
+            padding: 25px;
             border-radius: 16px;
             box-shadow: 0 5px 20px rgba(0,0,0,0.04);
         }
@@ -158,7 +174,28 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         .card h2 {
             color: #7657d5;
-            font-size: 32px;
+            font-size: 30px;
+        }
+
+        .quick-links {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 35px;
+        }
+
+        .quick-links a {
+            background: #7657d5;
+            color: white;
+            text-decoration: none;
+            padding: 12px 18px;
+            border-radius: 10px;
+            font-weight: bold;
+            font-size: 14px;
+        }
+
+        .quick-links a:hover {
+            background: #6243bd;
         }
 
         .section {
@@ -192,7 +229,13 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
             padding: 20px 0;
         }
 
-        @media (max-width: 700px) {
+        @media (max-width: 900px) {
+            .cards {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
+        @media (max-width: 550px) {
             .cards {
                 grid-template-columns: 1fr;
             }
@@ -237,8 +280,13 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
         </div>
 
         <div class="card">
-            <p>Subjects</p>
-            <h2><?= (int) $subjectCount ?></h2>
+            <p>My Subjects</p>
+            <h2><?= $subjectCount ?></h2>
+        </div>
+
+        <div class="card">
+            <p>Total Credits</p>
+            <h2><?= $totalCredits ?></h2>
         </div>
 
         <div class="card">
@@ -247,6 +295,11 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
         </div>
 
     </section>
+
+    <nav class="quick-links">
+        <a href="subjects.php">My Subjects</a>
+        <a href="add_subject.php">Add Subjects</a>
+    </nav>
 
     <section class="section">
         <h2>Recent Grades</h2>
