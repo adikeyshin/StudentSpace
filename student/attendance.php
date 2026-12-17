@@ -4,9 +4,7 @@ require_once '../config/database.php';
 
 $userId = (int) $_SESSION["user_id"];
 
-$stmt = $pdo->prepare(
-    "SELECT id FROM students WHERE user_id = ?"
-);
+$stmt = $pdo->prepare("SELECT id FROM students WHERE user_id = ?");
 $stmt->execute([$userId]);
 $student = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -23,6 +21,20 @@ if (empty($_SESSION["csrf_token"])) {
 $message = "";
 $error = "";
 
+$allowedStatuses = ["present", "absent", "late"];
+
+// Validate date
+function isValidAttendanceDate($date) {
+    return is_string($date)
+        && preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)
+        && checkdate(
+            (int) substr($date, 5, 2),
+            (int) substr($date, 8, 2),
+            (int) substr($date, 0, 4)
+        )
+        && $date <= date('Y-m-d');
+}
+
 // Get enrolled subjects
 $stmt = $pdo->prepare(
     "SELECT subjects.id, subjects.subject_name
@@ -35,12 +47,7 @@ $stmt = $pdo->prepare(
 $stmt->execute([$studentId]);
 $subjects = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-$subjectIds = array_map(
-    'intval',
-    array_column($subjects, 'id')
-);
-
-$allowedStatuses = ["present", "absent", "late"];
+$subjectIds = array_map('intval', array_column($subjects, 'id'));
 
 // Handle forms
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
@@ -61,20 +68,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         $attendanceDate = $_POST["attendance_date"] ?? "";
         $status = $_POST["status"] ?? "";
 
-        $validDate = preg_match(
-            '/^\d{4}-\d{2}-\d{2}$/',
-            $attendanceDate
-        ) &&
-        checkdate(
-            (int) substr($attendanceDate, 5, 2),
-            (int) substr($attendanceDate, 8, 2),
-            (int) substr($attendanceDate, 0, 4)
-        ) &&
-        $attendanceDate <= date('Y-m-d');
-
         if (
             !in_array($subjectId, $subjectIds, true) ||
-            !$validDate ||
+            !isValidAttendanceDate($attendanceDate) ||
             !in_array($status, $allowedStatuses, true)
         ) {
             $error = "Please enter valid attendance information.";
@@ -115,20 +111,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         $attendanceDate = $_POST["attendance_date"] ?? "";
         $status = $_POST["status"] ?? "";
 
-        $validDate = preg_match(
-            '/^\d{4}-\d{2}-\d{2}$/',
-            $attendanceDate
-        ) &&
-        checkdate(
-            (int) substr($attendanceDate, 5, 2),
-            (int) substr($attendanceDate, 8, 2),
-            (int) substr($attendanceDate, 0, 4)
-        ) &&
-        $attendanceDate <= date('Y-m-d');
-
         if (
             !in_array($subjectId, $subjectIds, true) ||
-            !$validDate ||
+            !isValidAttendanceDate($attendanceDate) ||
             !in_array($status, $allowedStatuses, true)
         ) {
             $error = "Please enter valid attendance information.";
@@ -207,27 +192,93 @@ if (isset($_GET["edit"])) {
     $editRecord = $stmt->fetch(PDO::FETCH_ASSOC);
 }
 
-// Attendance history
-$stmt = $pdo->prepare(
-    "SELECT
+// FILTERS
+$search = trim($_GET["search"] ?? "");
+$statusFilter = $_GET["status_filter"] ?? "";
+$dateFrom = $_GET["date_from"] ?? "";
+$dateTo = $_GET["date_to"] ?? "";
+$sort = $_GET["sort"] ?? "newest";
+
+$filterError = "";
+
+if (!in_array($statusFilter, $allowedStatuses, true)) {
+    $statusFilter = "";
+}
+
+if (!in_array($sort, ["newest", "oldest"], true)) {
+    $sort = "newest";
+}
+
+if ($dateFrom !== "" && !isValidAttendanceDate($dateFrom)) {
+    $dateFrom = "";
+    $filterError = "Invalid start date. Please select a valid date.";
+}
+
+if ($dateTo !== "" && !isValidAttendanceDate($dateTo)) {
+    $dateTo = "";
+    $filterError = "Invalid end date. Please select a valid date.";
+}
+
+if ($dateFrom !== "" && $dateTo !== "" && $dateFrom > $dateTo) {
+    $dateFrom = "";
+    $dateTo = "";
+    $filterError = "Start date cannot be later than end date.";
+}
+
+// Sorting whitelist
+$sortOptions = [
+    "newest" => "attendance.attendance_date DESC, attendance.id DESC",
+    "oldest" => "attendance.attendance_date ASC, attendance.id ASC"
+];
+
+$orderBy = $sortOptions[$sort];
+
+// Build attendance query
+$sql = "
+    SELECT
         attendance.id,
+        attendance.subject_id,
         attendance.attendance_date,
         attendance.status,
         subjects.subject_name
-     FROM attendance
-     INNER JOIN subjects
+    FROM attendance
+    INNER JOIN subjects
         ON attendance.subject_id = subjects.id
-     INNER JOIN student_subjects
+    INNER JOIN student_subjects
         ON student_subjects.subject_id = subjects.id
-     WHERE attendance.student_id = ?
-       AND student_subjects.student_id = ?
-     ORDER BY attendance.attendance_date DESC, attendance.id DESC"
-);
+    WHERE attendance.student_id = ?
+      AND student_subjects.student_id = ?
+";
 
-$stmt->execute([$studentId, $studentId]);
+$params = [$studentId, $studentId];
+
+if ($search !== "") {
+    $sql .= " AND subjects.subject_name LIKE ?";
+    $params[] = "%" . $search . "%";
+}
+
+if ($statusFilter !== "") {
+    $sql .= " AND attendance.status = ?";
+    $params[] = $statusFilter;
+}
+
+if ($dateFrom !== "") {
+    $sql .= " AND attendance.attendance_date >= ?";
+    $params[] = $dateFrom;
+}
+
+if ($dateTo !== "") {
+    $sql .= " AND attendance.attendance_date <= ?";
+    $params[] = $dateTo;
+}
+
+$sql .= " ORDER BY " . $orderBy;
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
 $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Statistics
+// Statistics: always show all records, independently of filters
 $stmt = $pdo->prepare(
     "SELECT
         COUNT(*) AS total,
@@ -361,9 +412,10 @@ $attendanceRate = $total > 0
             border: 1px solid #ddd;
             border-radius: 9px;
             font-size: 15px;
+            background: white;
         }
 
-        button, .cancel {
+        button, .cancel, .reset {
             display: inline-block;
             border: none;
             padding: 12px 18px;
@@ -379,7 +431,7 @@ $attendanceRate = $total > 0
             color: white;
         }
 
-        .cancel {
+        .cancel, .reset {
             background: #eee;
             color: #444;
             margin-left: 8px;
@@ -399,6 +451,30 @@ $attendanceRate = $total > 0
             padding: 14px;
             border-radius: 9px;
             margin-bottom: 20px;
+        }
+
+        .filter-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 15px;
+            margin-bottom: 15px;
+        }
+
+        .filter-actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .filter-button {
+            background: #7657d5;
+            color: white;
+        }
+
+        .filter-info {
+            color: #777;
+            font-size: 14px;
+            margin-bottom: 15px;
         }
 
         table {
@@ -471,10 +547,22 @@ $attendanceRate = $total > 0
             .stats {
                 grid-template-columns: repeat(2, 1fr);
             }
+
+            .filter-grid {
+                grid-template-columns: repeat(2, 1fr);
+            }
         }
 
         @media (max-width: 600px) {
-            .stats {
+            header {
+                padding: 18px 5%;
+            }
+
+            main {
+                margin: 25px auto;
+            }
+
+            .stats, .filter-grid {
                 grid-template-columns: 1fr;
             }
 
@@ -515,6 +603,13 @@ $attendanceRate = $total > 0
         </div>
     <?php endif; ?>
 
+    <?php if ($filterError): ?>
+        <div class="error">
+            <?= htmlspecialchars($filterError) ?>
+        </div>
+    <?php endif; ?>
+
+    <!-- STATISTICS -->
     <section class="stats">
 
         <div class="stat">
@@ -539,6 +634,7 @@ $attendanceRate = $total > 0
 
     </section>
 
+    <!-- ADD / EDIT FORM -->
     <section class="form-section">
 
         <h2>
@@ -642,9 +738,101 @@ $attendanceRate = $total > 0
 
     </section>
 
+    <!-- FILTERS -->
+    <section class="history">
+
+        <h2>Search and Filter Attendance</h2>
+
+        <form method="GET" action="attendance.php">
+
+            <div class="filter-grid">
+
+                <div class="form-group">
+                    <label for="search">Search by subject</label>
+                    <input
+                        type="text"
+                        id="search"
+                        name="search"
+                        placeholder="Enter subject name..."
+                        value="<?= htmlspecialchars($search) ?>"
+                    >
+                </div>
+
+                <div class="form-group">
+                    <label for="status_filter">Filter by status</label>
+                    <select name="status_filter" id="status_filter">
+                        <option value="">All statuses</option>
+                        <option value="present" <?= $statusFilter === "present" ? "selected" : "" ?>>
+                            Present
+                        </option>
+                        <option value="absent" <?= $statusFilter === "absent" ? "selected" : "" ?>>
+                            Absent
+                        </option>
+                        <option value="late" <?= $statusFilter === "late" ? "selected" : "" ?>>
+                            Late
+                        </option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="sort">Sort by date</label>
+                    <select name="sort" id="sort">
+                        <option value="newest" <?= $sort === "newest" ? "selected" : "" ?>>
+                            Newest first
+                        </option>
+                        <option value="oldest" <?= $sort === "oldest" ? "selected" : "" ?>>
+                            Oldest first
+                        </option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="date_from">From date</label>
+                    <input
+                        type="date"
+                        id="date_from"
+                        name="date_from"
+                        max="<?= date('Y-m-d') ?>"
+                        value="<?= htmlspecialchars($dateFrom) ?>"
+                    >
+                </div>
+
+                <div class="form-group">
+                    <label for="date_to">To date</label>
+                    <input
+                        type="date"
+                        id="date_to"
+                        name="date_to"
+                        max="<?= date('Y-m-d') ?>"
+                        value="<?= htmlspecialchars($dateTo) ?>"
+                    >
+                </div>
+
+            </div>
+
+            <div class="filter-actions">
+                <button type="submit" class="filter-button">
+                    Apply Filters
+                </button>
+
+                <a href="attendance.php" class="reset">
+                    Reset
+                </a>
+            </div>
+
+        </form>
+
+    </section>
+
+    <!-- ATTENDANCE HISTORY -->
     <section class="history">
 
         <h2>Attendance History</h2>
+
+        <p class="filter-info">
+            Showing <?= count($records) ?> record(s).
+            Total records: <?= $total ?>.
+        </p>
 
         <?php if (count($records) > 0): ?>
 
@@ -718,8 +906,8 @@ $attendanceRate = $total > 0
         <?php else: ?>
 
             <p class="empty">
-                You don't have any attendance records yet.
-                Add your first record above.
+                No attendance records match your search.
+                Try changing the filters or click Reset.
             </p>
 
         <?php endif; ?>
