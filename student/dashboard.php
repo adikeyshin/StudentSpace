@@ -85,6 +85,9 @@ $stmt = $pdo->prepare(
 );
 $stmt->execute([$studentId, $studentId]);
 $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Display group
+$groupName = trim($student["group_name"] ?? "");
 ?>
 
 <!DOCTYPE html>
@@ -192,6 +195,7 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
             border-radius: 10px;
             font-weight: bold;
             font-size: 14px;
+            transition: background 0.2s;
         }
 
         .quick-links a:hover {
@@ -247,6 +251,10 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
             .section {
                 overflow-x: auto;
             }
+
+            .navbar {
+                padding: 18px 5%;
+            }
         }
     </style>
 </head>
@@ -268,7 +276,9 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
         <p>Here is your academic overview.</p>
 
         <div class="profile">
-            Group: <?= htmlspecialchars($student["group_name"] ?? "Not assigned") ?>
+            Group: <?= htmlspecialchars(
+                $groupName !== "" ? $groupName : "Not assigned"
+            ) ?>
         </div>
     </section>
 
@@ -299,6 +309,8 @@ $recentGrades = $stmt->fetchAll(PDO::FETCH_ASSOC);
     <nav class="quick-links">
         <a href="subjects.php">My Subjects</a>
         <a href="add_subject.php">Add Subjects</a>
+        <a href="grades.php">My Grades</a>
+        <a href="attendance.php">My Attendance</a>
     </nav>
 
     <section class="section">
